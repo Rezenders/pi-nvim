@@ -1,20 +1,55 @@
 local M = {}
 
---- Directory holding the .info manifests / marker files. Must match the
---- pi extension's SOCKETS_DIR: /tmp on unix, %TEMP% on Windows.
+--- Directory holding the .info manifests / socket files. Must match the pi
+--- extension's SOCKETS_DIR (/tmp/pi-nvim-sockets); overridable for tests.
+--- @return string
 local function sockets_dir()
-  if vim.fn.has("win32") == 1 then
-    local tmp = vim.env.TEMP or vim.env.TMP
-    return tmp and (tmp:gsub("\\", "/") .. "/pi-nvim-sockets") or nil
+  return M.config.sockets_dir or "/tmp/pi-nvim-sockets"
+end
+
+--- True if the session described by an .info manifest is actually reachable.
+--- A stale unix socket file survives process death, so fs_stat alone is not a
+--- liveness check. kill -0 verifies the PID recorded in the .info manifest.
+--- pid < 1 rejects pid 0 (kill -0 0 signals the caller's whole process group
+--- and always succeeds) and malformed manifests; negative pids are impossible.
+--- @param info table Decoded .info manifest
+--- @return boolean
+local function session_alive(info)
+  if type(info.pid) ~= "number" or info.pid < 1 then return false end
+  vim.fn.system({ "kill", "-0", tostring(info.pid) })
+  return vim.v.shell_error == 0
+end
+
+--- Format an ISO-8601 UTC timestamp for display in local time.
+--- "2026-12-29T13:30:13.584Z" -> "10:30" if today, "Dec 28 20:39" otherwise.
+--- @param iso string ISO-8601 timestamp with UTC designator
+--- @return string
+local function format_started(iso)
+  local y, mo, d, h, mi, s = iso:match("(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
+  if not y then return iso end
+  -- os.time() reads the table as local time; feed it the UTC fields and correct
+  -- by the current UTC offset to recover the true epoch.
+  local as_local = os.time({
+    year = tonumber(y), month = tonumber(mo), day = tonumber(d),
+    hour = tonumber(h), min = tonumber(mi), sec = tonumber(s) or 0,
+  })
+  local utc_offset = os.time() - os.time(os.date("!*t"))
+  local epoch = as_local + utc_offset
+  if os.date("%Y-%m-%d", epoch) == os.date("%Y-%m-%d") then
+    return os.date("%H:%M", epoch)
   end
-  return "/tmp/pi-nvim-sockets"
+  return os.date("%b %d %H:%M", epoch)
 end
 
 --- @class pi_nvim.Config
 --- @field socket_path string|nil  Override socket path (default: auto-discover)
+--- @field sockets_dir string|nil  Override sockets directory (default: /tmp/pi-nvim-sockets)
+--- @field latest_link string|nil  Override latest-session symlink (default: /tmp/pi-nvim-latest.sock)
 --- @field set_default_keymaps boolean|nil  Whether to create the default <leader>p mappings (default: true)
 M.config = {
   socket_path = nil,
+  sockets_dir = nil,
+  latest_link = nil,
   set_default_keymaps = true,
 }
 
@@ -106,8 +141,7 @@ function M.get_socket_path()
   -- Scan the sockets directory for .info files
   local ok, files = pcall(vim.fn.glob, sd .. "/*.info", false, true)
   if ok and files then
-    -- Collect live sessions. The .sock file is a real unix socket on unix and
-    -- a liveness marker on Windows; the connect address always comes from the
+    -- Collect live sessions. The connect address always comes from the
     -- manifest's "socket" field (falls back to the file-derived path).
     local best_sock, best_mtime = nil, 0
     local any_sock, any_mtime = nil, 0
@@ -119,7 +153,7 @@ function M.get_socket_path()
           local sock_file = info_path:sub(1, -6) -- strip ".info"
           local stat = vim.uv.fs_stat(sock_file)
           local addr = info.socket or sock_file
-          if stat then
+          if stat and session_alive(info) then
             if stat.mtime.sec > any_mtime then
               any_mtime = stat.mtime.sec
               any_sock = addr
@@ -136,12 +170,10 @@ function M.get_socket_path()
     if any_sock then return any_sock end
   end
 
-  -- Fall back to latest symlink (unix only; Windows has none)
-  if vim.fn.has("win32") == 0 then
-    local latest = "/tmp/pi-nvim-latest.sock"
-    if vim.uv.fs_stat(latest) then
-      return latest
-    end
+  -- Fall back to latest symlink
+  local latest = M.config.latest_link or "/tmp/pi-nvim-latest.sock"
+  if vim.uv.fs_stat(latest) then
+    return latest
   end
 
   return nil
@@ -481,27 +513,23 @@ function M.list_sessions()
       local parsed_ok, info = pcall(vim.json.decode, content[1])
       if parsed_ok and info then
         local sock_file = info_path:sub(1, -6)
-        local alive = vim.uv.fs_stat(sock_file) ~= nil
-        if alive then
-          -- Format start time as relative or short time
-          local started = ""
-          if info.startedAt then
-            local ok2, ts = pcall(function()
-              -- Parse ISO 8601: "2026-03-01T14:10:09.123Z"
-              local y, mo, d, h, mi, s = info.startedAt:match("(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
-              if h and mi then
-                return string.format("%s:%s", h, mi)
-              end
-              return info.startedAt
-            end)
-            if ok2 then started = ts end
-          end
+        if session_alive(info) then
           table.insert(sessions, {
             cwd = info.cwd or "?",
-            pid = info.pid or "?",
-            started = started,
+            pid = info.pid,
+            started = info.startedAt and format_started(info.startedAt) or "",
             socket = info.socket or sock_file,
           })
+        elseif type(info.pid) == "number" and info.pid >= 1 then
+          -- Stale manifest from a dead session: remove socket + manifest so the
+          -- picker self-heals. Never touch entries with missing/invalid pid.
+          pcall(vim.uv.fs_unlink, sock_file)
+          pcall(vim.uv.fs_unlink, info_path)
+          local latest = M.config.latest_link or "/tmp/pi-nvim-latest.sock"
+          local ok_link, target = pcall(vim.uv.fs_readlink, latest)
+          if ok_link and target == (info.socket or sock_file) then
+            pcall(vim.uv.fs_unlink, latest)
+          end
         end
       end
     end
